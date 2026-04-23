@@ -19,7 +19,7 @@ private:
   double marker_size_, delta_width_qr_center_, delta_height_qr_center_;
   double delta_width_circles_, delta_height_circles_;
   int min_detected_markers_;
-  cv::Ptr<cv::aruco::Dictionary> dictionary_;
+  cv::aruco::Dictionary dictionary_;  // OpenCV 4.7+: value type, not Ptr
   rclcpp::Node::SharedPtr node_;
 
 public:
@@ -151,18 +151,18 @@ public:
     }
 
     std::vector<int> boardIds{1, 2, 4, 3}; // IDs order as explained above
+    // Board::create() was removed in OpenCV 4.7+; use the constructor directly.
+    // dictionary_ is now a value type (not Ptr) in OpenCV 4.7+.
     cv::Ptr<cv::aruco::Board> board =
-        cv::aruco::Board::create(boardCorners, dictionary_, boardIds);
+        cv::makePtr<cv::aruco::Board>(boardCorners, dictionary_, boardIds);
 
-    cv::Ptr<cv::aruco::DetectorParameters> parameters =
-        cv::aruco::DetectorParameters::create();
-    // set tp use corner refinement for accuracy, values obtained
-    // for pixel coordinates are more accurate than the neaterst pixel
-
+    // DetectorParameters::create() removed in OpenCV 4.7+; use value directly.
+    cv::aruco::DetectorParameters parameters;
+    // set to use corner refinement for accuracy
 #if (CV_MAJOR_VERSION == 3 && CV_MINOR_VERSION <= 2) || CV_MAJOR_VERSION < 3
-    parameters->doCornerRefinement = true;
+    parameters.doCornerRefinement = true;
 #else
-    parameters->cornerRefinementMethod = cv::aruco::CORNER_REFINE_SUBPIX;
+    parameters.cornerRefinementMethod = cv::aruco::CORNER_REFINE_SUBPIX;
 #endif
 
     // Detect markers

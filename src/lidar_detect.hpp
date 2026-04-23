@@ -99,7 +99,7 @@ public:
 
         pcl::VoxelGrid<pcl::PointXYZ> voxel_filter;
         voxel_filter.setInputCloud(filtered_cloud_);
-        voxel_filter.setLeafSize(0.005f, 0.005f, 0.005f);
+        voxel_filter.setLeafSize(0.002f, 0.002f, 0.002f); // finer grid → denser plane → fewer false boundary pts
         voxel_filter.filter(*filtered_cloud_);
         RCLCPP_INFO(node_->get_logger(), "Filtered cloud size: %ld", filtered_cloud_->size());
         save2PLY(filtered_cloud_, output_path_ + "filtered_cloud.ply");
@@ -120,6 +120,33 @@ public:
         extract.setIndices(plane_inliers);
         extract.filter(*plane_cloud_);
         RCLCPP_INFO(node_->get_logger(), "Plane cloud size: %ld", plane_cloud_->size());
+
+        // 2b. 从平面点中取最大连通簇 → 剔除背景墙/地面等共面杂点
+        {
+            pcl::search::KdTree<pcl::PointXYZ>::Ptr tree_p(new pcl::search::KdTree<pcl::PointXYZ>);
+            tree_p->setInputCloud(plane_cloud_);
+            std::vector<pcl::PointIndices> plane_clusters;
+            pcl::EuclideanClusterExtraction<pcl::PointXYZ> ec_p;
+            ec_p.setClusterTolerance(0.03);
+            ec_p.setMinClusterSize(50);
+            ec_p.setMaxClusterSize(500000);
+            ec_p.setSearchMethod(tree_p);
+            ec_p.setInputCloud(plane_cloud_);
+            ec_p.extract(plane_clusters);
+            if (!plane_clusters.empty())
+            {
+                auto best = std::max_element(plane_clusters.begin(), plane_clusters.end(),
+                    [](const pcl::PointIndices &a, const pcl::PointIndices &b){
+                        return a.indices.size() < b.indices.size(); });
+                pcl::PointCloud<pcl::PointXYZ>::Ptr board_only(new pcl::PointCloud<pcl::PointXYZ>);
+                pcl::ExtractIndices<pcl::PointXYZ> ex2;
+                ex2.setInputCloud(plane_cloud_);
+                ex2.setIndices(std::make_shared<pcl::PointIndices>(*best));
+                ex2.filter(*board_only);
+                *plane_cloud_ = *board_only;
+                RCLCPP_INFO(node_->get_logger(), "Board-only cloud size (largest cluster): %ld", plane_cloud_->size());
+            }
+        }
         save2PLY(plane_cloud_, output_path_ + "plane_cloud.ply");
         // 3. 平面点云对齐
         aligned_cloud_->reserve(plane_cloud_->size());
@@ -155,101 +182,133 @@ public:
         pcl::NormalEstimation<pcl::PointXYZ, pcl::Normal> normal_estimator;
         pcl::PointCloud<pcl::Normal>::Ptr normals(new pcl::PointCloud<pcl::Normal>);
         normal_estimator.setInputCloud(aligned_cloud_);
-        normal_estimator.setRadiusSearch(0.03); // 设置法线估计的搜索半径
+        normal_estimator.setRadiusSearch(0.015);
         normal_estimator.compute(*normals);
 
         pcl::PointCloud<pcl::Boundary> boundaries;
         pcl::BoundaryEstimation<pcl::PointXYZ, pcl::Normal, pcl::Boundary> boundary_estimator;
         boundary_estimator.setInputCloud(aligned_cloud_);
         boundary_estimator.setInputNormals(normals);
-        boundary_estimator.setRadiusSearch(0.03);       // 设置边界检测的搜索半径
-        boundary_estimator.setAngleThreshold(M_PI / 4); // 设置角度阈值
+        boundary_estimator.setRadiusSearch(0.015);
+        boundary_estimator.setAngleThreshold(M_PI / 4);
         boundary_estimator.compute(boundaries);
+
+        // 只保留离板面包围盒边缘足够远的边缘点（去除板子本身的外边缘）
+        float ax_min = std::numeric_limits<float>::max(), ax_max = -ax_min;
+        float ay_min = ax_min, ay_max = -ax_min;
+        for (const auto &pt : *aligned_cloud_)
+        {
+            ax_min = std::min(ax_min, pt.x); ax_max = std::max(ax_max, pt.x);
+            ay_min = std::min(ay_min, pt.y); ay_max = std::max(ay_max, pt.y);
+        }
+        const float trim = static_cast<float>(circle_radius_) * 0.4f;
 
         for (size_t i = 0; i < aligned_cloud_->size(); ++i)
         {
             if (boundaries.points[i].boundary_point > 0)
             {
-                edge_cloud_->push_back(aligned_cloud_->points[i]);
+                const auto &pt = aligned_cloud_->points[i];
+                if (pt.x < ax_min + trim || pt.x > ax_max - trim ||
+                    pt.y < ay_min + trim || pt.y > ay_max - trim)
+                    continue;
+                edge_cloud_->push_back(pt);
             }
         }
-        RCLCPP_INFO(node_->get_logger(), "Extracted %ld edge points.", edge_cloud_->size());
+        RCLCPP_INFO(node_->get_logger(), "Edge points after trim: %ld", edge_cloud_->size());
         save2PLY(edge_cloud_, output_path_ + "edge_cloud.ply");
         // 5. 对边缘点进行聚类
+        if (edge_cloud_->empty())
+        {
+            RCLCPP_WARN(node_->get_logger(), "No edge points found after trimming.");
+            return;
+        }
+
         pcl::search::KdTree<pcl::PointXYZ>::Ptr tree(new pcl::search::KdTree<pcl::PointXYZ>);
         tree->setInputCloud(edge_cloud_);
 
         std::vector<pcl::PointIndices> cluster_indices;
         pcl::EuclideanClusterExtraction<pcl::PointXYZ> ec;
-        ec.setClusterTolerance(0.02); // 设置聚类距离阈值
-        ec.setMinClusterSize(50);     // 最小点数
-        ec.setMaxClusterSize(1000);   // 最大点数
+        ec.setClusterTolerance(0.012);
+        ec.setMinClusterSize(10);
+        ec.setMaxClusterSize(2000);
         ec.setSearchMethod(tree);
         ec.setInputCloud(edge_cloud_);
         ec.extract(cluster_indices);
 
-        RCLCPP_INFO(node_->get_logger(), "Number of edge clusters: %ld", cluster_indices.size());
+        RCLCPP_INFO(node_->get_logger(), "Edge clusters: %ld", cluster_indices.size());
 
-        // 6. 对每个聚类进行圆拟合
-        center_z0_cloud_->reserve(4);
+        // 6. 对每个聚类进行圆拟合，收集所有候选，最终取 error 最小的 4 个
         Eigen::Matrix3d R_inv = R.inverse();
 
-        // 对每个聚类进行圆拟合
+        struct CircleCandidate {
+            double error;
+            pcl::PointXYZ center_z0;
+            pcl::PointXYZ center_orig;
+        };
+        std::vector<CircleCandidate> candidates;
+
         for (size_t i = 0; i < cluster_indices.size(); ++i)
         {
             pcl::PointCloud<pcl::PointXYZ>::Ptr cluster(new pcl::PointCloud<pcl::PointXYZ>);
             for (const auto &idx : cluster_indices[i].indices)
-            {
                 cluster->push_back(edge_cloud_->points[idx]);
-            }
 
-            // 圆拟合
             pcl::ModelCoefficients::Ptr coefficients(new pcl::ModelCoefficients);
             pcl::PointIndices::Ptr inliers(new pcl::PointIndices);
             pcl::SACSegmentation<pcl::PointXYZ> seg;
             seg.setOptimizeCoefficients(true);
             seg.setModelType(pcl::SACMODEL_CIRCLE2D);
             seg.setMethodType(pcl::SAC_RANSAC);
-            seg.setDistanceThreshold(0.01); // 设置距离阈值
-            seg.setMaxIterations(1000);     // 设置最大迭代次数
+            seg.setDistanceThreshold(0.005);
+            seg.setMaxIterations(1000);
+            seg.setRadiusLimits(circle_radius_ * 0.7, circle_radius_ * 1.3);
             seg.setInputCloud(cluster);
             seg.segment(*inliers, *coefficients);
 
-            if (inliers->indices.size() > 0)
+            if (inliers->indices.empty()) continue;
+
+            double error = 0.0;
+            for (const auto &idx : inliers->indices)
             {
-                // 计算拟合误差
-                double error = 0.0;
-                for (const auto &idx : inliers->indices)
-                {
-                    double dx = cluster->points[idx].x - coefficients->values[0];
-                    double dy = cluster->points[idx].y - coefficients->values[1];
-                    double distance = sqrt(dx * dx + dy * dy) - circle_radius_; // 距离误差
-                    error += abs(distance);
-                }
-                error /= inliers->indices.size();
-
-                // 如果拟合误差较小，则认为是一个圆洞
-                std::cout << "inliers->indices.size() " << inliers->indices.size() << " " << error << std::endl;
-                if (error < 0.02)
-                {
-                    // 将恢复后的圆心坐标添加到点云中
-                    pcl::PointXYZ center_point;
-                    center_point.x = coefficients->values[0];
-                    center_point.y = coefficients->values[1];
-                    center_point.z = 0.0;
-                    center_z0_cloud_->push_back(center_point);
-
-                    // 将圆心坐标逆变换回原始坐标系
-                    Eigen::Vector3d aligned_point(center_point.x, center_point.y, center_point.z + average_z);
-                    Eigen::Vector3d original_point = R_inv * aligned_point;
-
-                    pcl::PointXYZ center_point_origin;
-                    center_point_origin.x = original_point.x();
-                    center_point_origin.y = original_point.y();
-                    center_point_origin.z = original_point.z();
-                    center_cloud->points.push_back(center_point_origin);
-                }
+                double dx = cluster->points[idx].x - coefficients->values[0];
+                double dy = cluster->points[idx].y - coefficients->values[1];
+                error += std::abs(std::sqrt(dx*dx + dy*dy) - circle_radius_);
             }
+            error /= inliers->indices.size();
+
+            RCLCPP_INFO(node_->get_logger(),
+                "Cluster %ld: %ld pts, inliers %ld, radius %.4f, error %.4f",
+                i, cluster->size(), inliers->indices.size(),
+                coefficients->values[2], error);
+
+            if (error < 0.015)
+            {
+                pcl::PointXYZ cp0;
+                cp0.x = coefficients->values[0];
+                cp0.y = coefficients->values[1];
+                cp0.z = 0.0;
+
+                Eigen::Vector3d orig = R_inv * Eigen::Vector3d(cp0.x, cp0.y, average_z);
+                pcl::PointXYZ cp;
+                cp.x = orig.x(); cp.y = orig.y(); cp.z = orig.z();
+
+                candidates.push_back({error, cp0, cp});
+            }
+        }
+
+        // 按 error 升序，取最好的 4 个
+        std::sort(candidates.begin(), candidates.end(),
+                  [](const CircleCandidate &a, const CircleCandidate &b){ return a.error < b.error; });
+
+        size_t n_keep = std::min(candidates.size(), size_t(4));
+        RCLCPP_INFO(node_->get_logger(),
+            "Circle candidates: %ld, keeping best %ld", candidates.size(), n_keep);
+
+        center_z0_cloud_->reserve(4);
+        for (size_t i = 0; i < n_keep; ++i)
+        {
+            center_z0_cloud_->push_back(candidates[i].center_z0);
+            center_cloud->points.push_back(candidates[i].center_orig);
         }
     }
 
